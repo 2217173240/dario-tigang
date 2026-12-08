@@ -1,6 +1,13 @@
-# 达里奥提肛小助手 (DarioTiGang)
+<p align="center">
+  <img src="macos/AppIcon-dario.png" alt="达里奥提肛小助手 Logo" width="148" />
+</p>
 
-> **AI-Synced macOS & Windows Tray Kegel Pacer** — 趁 Claude / Codex / Gemini 思考的间隙，让北美御三家在菜单栏 / 系统托盘里陪你一起向心伸缩、科学提肛。
+<h1 align="center">达里奥提肛小助手 (DarioTiGang)</h1>
+
+<p align="center">
+  <strong>AI-Synced macOS &amp; Windows Tray Kegel Pacer</strong><br />
+  趁 Claude / Codex / Gemini 思考的间隙，让北美御三家在菜单栏 / 系统托盘里陪你一起向心伸缩、科学提肛。
+</p>
 
 <p align="center">
   <img src="assets/gifs/beimei_yusanjia.gif" alt="北美御三家同步向心伸缩动图" width="384" />
