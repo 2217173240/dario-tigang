@@ -1,7 +1,13 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod ai_watch;
 mod audio;
 mod gif_export;
 mod icon;
+mod platform;
 mod store;
 mod text_render;
 
@@ -14,25 +20,18 @@ use icon::LogoStyle;
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use notify_rust::Notification;
 use std::f32::consts::PI;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use store::{AiSyncMode, AppIconChoice, LogoMode, Store};
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 const APP_DISPLAY_NAME: &str = "达里奥提肛小助手";
 const TRAY_ID: &str = "io.github.dario-tigang.tray";
 const AUTOLAUNCH_APP_NAME: &str = "DarioTiGang";
 const GIF_EXPORT_FOLDER_NAME: &str = "DarioTiGang-GIFs";
-
-#[cfg(target_os = "macos")]
-const APP_ICON_DARIO: &[u8] = include_bytes!("../macos/AppIcon-dario.png");
-#[cfg(target_os = "macos")]
-const APP_ICON_ALTMAN: &[u8] = include_bytes!("../macos/AppIcon-altman.png");
 
 #[derive(Clone, Copy)]
 struct Level {
@@ -80,6 +79,7 @@ const COLORS: [ColorOption; 11] = [
 const HOLD_EASE_SECS: f32 = 0.35;
 const REST_EASE_SECS: f32 = 0.60;
 const IDLE_POLL_SECS: u64 = 15;
+const THEME_POLL_SECS: u64 = 5;
 const IDLE_PAUSE_SECS: u64 = 120;
 const IDLE_RESET_SECS: u64 = 300;
 const SIT_INCREMENT_CAP_SECS: u64 = 60;
@@ -135,7 +135,7 @@ struct MenuHandles {
     intervals: Vec<CheckMenuItem>,
     colors: Vec<CheckMenuItem>,
     fun_copy: CheckMenuItem,
-    show_title: CheckMenuItem,
+    show_title: Option<CheckMenuItem>,
     sound: CheckMenuItem,
     notify: CheckMenuItem,
     autostart: CheckMenuItem,
@@ -147,7 +147,7 @@ struct MenuHandles {
 fn build_menu(store: &Store, ai_mode_label: &str, demo_enabled: bool) -> MenuHandles {
     let menu = Menu::new();
     let status = MenuItem::new("今天 0 组", false, None);
-    let toggle = MenuItem::new("开始一组", true, None);
+    let toggle = MenuItem::new(format!("开始一组 ({})", platform::shortcut_hint()), true, None);
     let snooze = MenuItem::new(format!("{SNOOZE_MIN} 分钟后再说"), false, None);
     let demo_mode = CheckMenuItem::new("演示模式（持续伸缩）", true, demo_enabled, None);
 
@@ -177,13 +177,18 @@ fn build_menu(store: &Store, ai_mode_label: &str, demo_enabled: bool) -> MenuHan
         ai_syncs.push(item);
     }
 
-    let app_icon_sub = Submenu::new("App 图标", true);
     let mut app_icons = Vec::new();
-    for choice in AppIconChoice::ALL {
-        let item = CheckMenuItem::new(choice.label(), true, store.app_icon == choice, None);
-        let _ = app_icon_sub.append(&item);
-        app_icons.push(item);
-    }
+    let app_icon_sub = if platform::SUPPORTS_LIVE_APP_ICON_SWITCH {
+        let sub = Submenu::new("App 图标", true);
+        for choice in AppIconChoice::ALL {
+            let item = CheckMenuItem::new(choice.label(), true, store.app_icon == choice, None);
+            let _ = sub.append(&item);
+            app_icons.push(item);
+        }
+        Some(sub)
+    } else {
+        None
+    };
 
     let level_sub = Submenu::new("强度", true);
     let mut levels = Vec::new();
@@ -215,7 +220,16 @@ fn build_menu(store: &Store, ai_mode_label: &str, demo_enabled: bool) -> MenuHan
     }
 
     let fun_copy = CheckMenuItem::new("达里奥/奥特曼整活提示", true, store.fun_copy, None);
-    let show_title = CheckMenuItem::new("菜单栏显示倒数", true, store.show_title, None);
+    let show_title = if platform::SUPPORTS_TRAY_COUNTDOWN_TEXT {
+        Some(CheckMenuItem::new(
+            "菜单栏显示倒数",
+            true,
+            store.show_title,
+            None,
+        ))
+    } else {
+        None
+    };
     let sound = CheckMenuItem::new("声音", true, store.sound, None);
     let notify = CheckMenuItem::new("系统通知", true, store.notify, None);
     let autostart = CheckMenuItem::new("开机启动", true, store.autostart, None);
@@ -235,13 +249,17 @@ fn build_menu(store: &Store, ai_mode_label: &str, demo_enabled: bool) -> MenuHan
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&logo_sub);
     let _ = menu.append(&ai_sub);
-    let _ = menu.append(&app_icon_sub);
+    if let Some(app_icon_sub) = &app_icon_sub {
+        let _ = menu.append(app_icon_sub);
+    }
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&level_sub);
     let _ = menu.append(&interval_sub);
     let _ = menu.append(&color_sub);
     let _ = menu.append(&fun_copy);
-    let _ = menu.append(&show_title);
+    if let Some(show_title) = &show_title {
+        let _ = menu.append(show_title);
+    }
     let _ = menu.append(&sound);
     let _ = menu.append(&notify);
     let _ = menu.append(&autostart);
@@ -282,6 +300,7 @@ struct IconCache {
     dot: bool,
     text: Option<String>,
     resolved_rgb: Option<[u8; 3]>,
+    as_template: bool,
 }
 
 struct AppState {
@@ -304,6 +323,8 @@ struct AppState {
     icon_t_step: i32,
     icon_dot: bool,
     icon_cache: Option<IconCache>,
+    cached_system_color: (Option<[u8; 3]>, bool),
+    last_theme_poll: Instant,
     sit_secs: u64,
     reminded: bool,
     last_idle_poll: Instant,
@@ -380,6 +401,17 @@ fn resolve_color_rgb(color_idx: usize, style: LogoStyle) -> Option<[u8; 3]> {
         ColorSpec::System => None,
         ColorSpec::Brand => Some(style.brand_rgb()),
         ColorSpec::Fixed(rgb) => Some(rgb),
+    }
+}
+
+fn resolve_tray_color(
+    color_idx: usize,
+    style: LogoStyle,
+    system_color: (Option<[u8; 3]>, bool),
+) -> (Option<[u8; 3]>, bool) {
+    match resolve_color_rgb(color_idx, style) {
+        Some(rgb) => (Some(rgb), false),
+        None => system_color,
     }
 }
 
@@ -497,19 +529,24 @@ impl AppState {
     }
 
     fn sync_tray_icon_at(&mut self, now: Instant) {
-        let text = if self.store.show_title && !self.tray_text.is_empty() {
+        let text = if platform::SUPPORTS_TRAY_COUNTDOWN_TEXT
+            && self.store.show_title
+            && !self.tray_text.is_empty()
+        {
             Some(self.tray_text.clone())
         } else {
             None
         };
         let style = self.current_logo_style_at(now);
-        let resolved_rgb = resolve_color_rgb(self.store.color, style);
+        let (resolved_rgb, as_template) =
+            resolve_tray_color(self.store.color, style, self.cached_system_color);
         let key = IconCache {
             style,
             t_step: self.icon_t_step,
             dot: self.icon_dot,
             text: text.clone(),
             resolved_rgb,
+            as_template,
         };
         if self.icon_cache.as_ref() == Some(&key) {
             return;
@@ -518,11 +555,22 @@ impl AppState {
         if let Some(tray) = &self.tray {
             let t = self.icon_t_step as f32 / 40.0;
             let icon = icon::render_icon(style, t, self.icon_dot, text.as_deref(), resolved_rgb);
-            if resolved_rgb.is_none() {
-                let _ = tray.set_icon_templated(Some(icon));
-            } else {
-                let _ = tray.set_icon(Some(icon));
-            }
+            platform::set_tray_icon(tray, icon, as_template);
+        }
+    }
+
+    fn poll_system_theme(&mut self, now: Instant) {
+        if self.store.color != 0 {
+            return;
+        }
+        if now.duration_since(self.last_theme_poll) < Duration::from_secs(THEME_POLL_SECS) {
+            return;
+        }
+        self.last_theme_poll = now;
+        let next = platform::resolve_system_tray_color();
+        if next != self.cached_system_color {
+            self.cached_system_color = next;
+            self.sync_tray_icon_at(now);
         }
     }
 
@@ -602,9 +650,13 @@ impl AppState {
             .set_text(format!("监听：{}", self.ai_watcher.mode_label()));
 
         if self.session.is_some() {
-            self.menu.toggle.set_text("停止这组");
+            self.menu
+                .toggle
+                .set_text(format!("停止这组 ({})", platform::shortcut_hint()));
         } else {
-            self.menu.toggle.set_text("开始一组");
+            self.menu
+                .toggle
+                .set_text(format!("开始一组 ({})", platform::shortcut_hint()));
         }
         self.menu
             .snooze
@@ -716,7 +768,7 @@ impl AppState {
         }
         self.last_idle_poll = now;
         if self.session.is_none() && self.store.interval_min > 0 {
-            if let Some(idle) = system_idle_secs() {
+            if let Some(idle) = platform::system_idle_secs() {
                 if idle >= IDLE_RESET_SECS {
                     self.sit_secs = 0;
                     if self.reminded {
@@ -845,7 +897,15 @@ impl AppState {
 
         if text_changed {
             if let Some(tray) = &self.tray {
-                let tip = format!("第 {}/{} 次", rep.max(1), level.reps);
+                let tip = if platform::SUPPORTS_TRAY_COUNTDOWN_TEXT {
+                    format!("第 {}/{} 次", rep.max(1), level.reps)
+                } else {
+                    format!(
+                        "{APP_DISPLAY_NAME} · {text}（第 {}/{} 次）",
+                        rep.max(1),
+                        level.reps
+                    )
+                };
                 let _ = tray.set_tooltip(Some(tip));
             }
         }
@@ -871,15 +931,12 @@ fn send_notification(body: &str) {
 }
 
 fn export_gifs_to_desktop() {
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let out_dir = base.join("Desktop").join(GIF_EXPORT_FOLDER_NAME);
+    let out_dir = platform::desktop_dir().join(GIF_EXPORT_FOLDER_NAME);
     match gif_export::export_all_gifs(&out_dir) {
         Ok(paths) => {
-            let _ = Command::new("open").arg(&out_dir).spawn();
+            platform::reveal_in_file_manager(&out_dir);
             send_notification(&format!(
-                "已导出 {} 个透明动图到 ~/Desktop/{GIF_EXPORT_FOLDER_NAME}",
+                "已导出 {} 个透明动图到桌面/{GIF_EXPORT_FOLDER_NAME}",
                 paths.len()
             ));
         }
@@ -889,64 +946,25 @@ fn export_gifs_to_desktop() {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn apply_app_icon(choice: AppIconChoice, update_bundle_file: bool) {
-    use objc2::AnyThread;
-    use objc2_app_kit::{NSApplication, NSImage, NSWorkspace, NSWorkspaceIconCreationOptions};
-    use objc2_foundation::{MainThreadMarker, NSData, NSString};
-
-    let bytes: &'static [u8] = match choice {
-        AppIconChoice::Dario => APP_ICON_DARIO,
-        AppIconChoice::Altman => APP_ICON_ALTMAN,
-    };
-
-    let data = NSData::with_bytes(bytes);
-    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
-        return;
-    };
-
-    if let Some(mtm) = MainThreadMarker::new() {
-        let app = NSApplication::sharedApplication(mtm);
-        unsafe {
-            app.setApplicationIconImage(Some(&image));
-        }
-    }
-
-    if update_bundle_file {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(app_bundle) = exe
-                .ancestors()
-                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-            {
-                if let Some(bundle_str) = app_bundle.to_str() {
-                    let ns_path = NSString::from_str(bundle_str);
-                    let workspace = NSWorkspace::sharedWorkspace();
-                    let _ = workspace.setIcon_forFile_options(
-                        Some(&image),
-                        &ns_path,
-                        NSWorkspaceIconCreationOptions::empty(),
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn apply_app_icon(_choice: AppIconChoice, _update_bundle_file: bool) {}
-
 fn build_auto_launch() -> Option<auto_launch::AutoLaunch> {
     let exe = std::env::current_exe().ok()?;
-    let mut target = exe.clone();
-    for anc in exe.ancestors() {
-        if anc.extension().and_then(|e| e.to_str()) == Some("app") {
-            target = anc.to_path_buf();
-            break;
-        }
-    }
+    #[cfg(target_os = "macos")]
+    let target = exe
+        .ancestors()
+        .find(|anc| anc.extension().and_then(|e| e.to_str()) == Some("app"))
+        .map(Path::to_path_buf)
+        .unwrap_or(exe);
+    #[cfg(not(target_os = "macos"))]
+    let target = exe;
+    let target_str = target.to_str()?;
+    #[cfg(target_os = "windows")]
+    let app_path = format!("\"{target_str}\"");
+    #[cfg(not(target_os = "windows"))]
+    let app_path = target_str.to_string();
+
     AutoLaunchBuilder::new()
         .set_app_name(AUTOLAUNCH_APP_NAME)
-        .set_app_path(target.to_str()?)
+        .set_app_path(&app_path)
         .build()
         .ok()
 }
@@ -955,129 +973,7 @@ fn uninstall() {
     if let Some(al) = build_auto_launch() {
         let _ = al.disable();
     }
-    let _ = std::fs::remove_dir_all(store::data_dir());
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(app_bundle) = exe
-            .ancestors()
-            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-        {
-            let _ = std::fs::remove_dir_all(app_bundle);
-        } else {
-            let _ = std::fs::remove_file(exe);
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn system_idle_secs() -> Option<u64> {
-    use std::ffi::{CStr, c_char, c_void};
-    use std::ptr;
-
-    #[link(name = "IOKit", kind = "framework")]
-    unsafe extern "C" {
-        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
-        fn IOServiceGetMatchingServices(
-            main_port: u32,
-            matching: *mut c_void,
-            existing: *mut u32,
-        ) -> i32;
-        fn IOIteratorNext(iterator: u32) -> u32;
-        fn IOObjectRelease(object: u32) -> i32;
-        fn IORegistryEntryCreateCFProperties(
-            entry: u32,
-            properties: *mut *mut c_void,
-            allocator: *const c_void,
-            options: u32,
-        ) -> i32;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        static kCFAllocatorDefault: *const c_void;
-        fn CFStringCreateWithCString(
-            alloc: *const c_void,
-            c_str: *const c_char,
-            encoding: u32,
-        ) -> *const c_void;
-        fn CFDictionaryGetValueIfPresent(
-            the_dict: *const c_void,
-            key: *const c_void,
-            value: *mut *const c_void,
-        ) -> u8;
-        fn CFGetTypeID(cf: *const c_void) -> usize;
-        fn CFNumberGetTypeID() -> usize;
-        fn CFDataGetTypeID() -> usize;
-        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
-        fn CFDataGetBytes(the_data: *const c_void, range: CFRange, buffer: *mut u8);
-        fn CFRelease(cf: *const c_void);
-    }
-
-    #[repr(C)]
-    struct CFRange {
-        location: isize,
-        length: isize,
-    }
-
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
-
-    unsafe {
-        let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
-        if matching.is_null() {
-            return None;
-        }
-        let mut iter: u32 = 0;
-        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
-            return None;
-        }
-        let entry = IOIteratorNext(iter);
-        IOObjectRelease(iter);
-        if entry == 0 {
-            return None;
-        }
-        let mut props: *mut c_void = ptr::null_mut();
-        let kr = IORegistryEntryCreateCFProperties(entry, &mut props, kCFAllocatorDefault, 0);
-        IOObjectRelease(entry);
-        if kr != 0 || props.is_null() {
-            return None;
-        }
-
-        let key = CFStringCreateWithCString(
-            kCFAllocatorDefault,
-            CStr::from_bytes_with_nul_unchecked(b"HIDIdleTime\0").as_ptr(),
-            K_CF_STRING_ENCODING_UTF8,
-        );
-        let mut val: *const c_void = ptr::null();
-        let found = CFDictionaryGetValueIfPresent(props, key, &mut val);
-        CFRelease(key);
-
-        let mut ns: u64 = 0;
-        if found != 0 && !val.is_null() {
-            let tid = CFGetTypeID(val);
-            if tid == CFNumberGetTypeID() {
-                let mut v: i64 = 0;
-                if CFNumberGetValue(
-                    val,
-                    K_CF_NUMBER_SINT64_TYPE,
-                    &mut v as *mut i64 as *mut c_void,
-                ) != 0
-                {
-                    ns = v.max(0) as u64;
-                }
-            } else if tid == CFDataGetTypeID() {
-                let mut buf = [0u8; 8];
-                CFDataGetBytes(val, CFRange { location: 0, length: 8 }, buf.as_mut_ptr());
-                ns = u64::from_ne_bytes(buf);
-            }
-        }
-        CFRelease(props);
-        Some(ns / 1_000_000_000)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn system_idle_secs() -> Option<u64> {
-    None
+    platform::schedule_self_uninstall(&store::data_dir());
 }
 
 fn handle_cli_args() -> Option<i32> {
@@ -1106,12 +1002,19 @@ fn handle_cli_args() -> Option<i32> {
 }
 
 fn main() {
+    platform::attach_parent_console_if_needed();
+
     if let Some(code) = handle_cli_args() {
         std::process::exit(code);
     }
 
+    let _instance_guard = match platform::acquire_single_instance() {
+        Some(guard) => guard,
+        None => return,
+    };
+
     let mut event_loop = EventLoopBuilder::new().build();
-    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    platform::configure_event_loop(&mut event_loop);
 
     let mut store = Store::load();
     let mut ai_watcher = AiWatcher::new();
@@ -1131,7 +1034,7 @@ fn main() {
         store.logo_mode = LogoMode::Auto;
     }
 
-    apply_app_icon(store.app_icon, false);
+    platform::apply_app_icon(store.app_icon, false);
 
     let menu = build_menu(&store, &ai_watcher.mode_label(), start_demo_mode);
 
@@ -1148,19 +1051,18 @@ fn main() {
         start_demo_mode && !initial_ai.active,
         0.0,
     );
-    let initial_rgb = resolve_color_rgb(store.color, initial_style);
+    let initial_system_color = platform::resolve_system_tray_color();
+    let (initial_rgb, initial_template) =
+        resolve_tray_color(store.color, initial_style, initial_system_color);
     let initial_icon = icon::render_icon(initial_style, 0.0, false, None, initial_rgb);
-    let mut tray_builder = TrayIconBuilder::new()
+    let tray_builder = TrayIconBuilder::new()
         .with_id(TRAY_ID)
         .with_menu(Box::new(menu.menu.clone()))
         .with_tooltip(APP_DISPLAY_NAME);
-    tray_builder = if initial_rgb.is_none() {
-        tray_builder.with_icon_templated(initial_icon)
-    } else {
-        tray_builder.with_icon(initial_icon)
-    };
+    let tray_builder = platform::apply_builder_icon(tray_builder, initial_icon, initial_template);
     let tray = tray_builder.build().ok();
 
+    let now_init = Instant::now();
     let mut state = AppState {
         store,
         menu,
@@ -1181,9 +1083,11 @@ fn main() {
         icon_t_step: 0,
         icon_dot: false,
         icon_cache: None,
+        cached_system_color: initial_system_color,
+        last_theme_poll: now_init,
         sit_secs: 0,
         reminded: false,
-        last_idle_poll: Instant::now(),
+        last_idle_poll: now_init,
     };
     state.sync_tray_icon();
     state.refresh_menu();
@@ -1210,6 +1114,7 @@ fn main() {
 
     event_loop.run(move |event, _, control_flow| {
         let _keep_hotkey_alive = &hotkey_manager;
+        let _keep_instance_guard = &_instance_guard;
 
         while let Ok(ev) = hotkey_rx.try_recv() {
             if ev.id == toggle_hotkey_id && ev.state == HotKeyState::Pressed {
@@ -1266,7 +1171,7 @@ fn main() {
                 let choice = AppIconChoice::ALL[idx];
                 state.store.app_icon = choice;
                 state.store.save();
-                apply_app_icon(choice, true);
+                platform::apply_app_icon(choice, true);
             } else if let Some(idx) = state.menu.levels.iter().position(|m| m.id() == id) {
                 for (i, item) in state.menu.levels.iter().enumerate() {
                     item.set_checked(i == idx);
@@ -1294,8 +1199,10 @@ fn main() {
                 state.store.save();
                 state.refresh_menu();
                 state.update_idle_tooltip();
-            } else if id == state.menu.show_title.id() {
-                state.store.show_title = state.menu.show_title.is_checked();
+            } else if let Some(show_title) =
+                state.menu.show_title.as_ref().filter(|item| item.id() == id)
+            {
+                state.store.show_title = show_title.is_checked();
                 state.store.save();
                 state.sync_tray_icon();
             } else if id == state.menu.sound.id() {
@@ -1343,6 +1250,7 @@ fn main() {
             state.audio.maybe_release();
             let now = Instant::now();
 
+            state.poll_system_theme(now);
             state.poll_ai_state(now);
 
             if let Some(next_wake) = state.tick_exercise() {
@@ -1420,6 +1328,9 @@ fn main() {
             state.sync_tray_icon_at(now);
 
             let mut next_wake = state.last_idle_poll + Duration::from_secs(IDLE_POLL_SECS);
+            if cfg!(target_os = "windows") && state.store.color == 0 {
+                next_wake = next_wake.min(state.last_theme_poll + Duration::from_secs(THEME_POLL_SECS));
+            }
             if state.store.ai_sync != AiSyncMode::Off || state.store.logo_mode == LogoMode::Auto {
                 next_wake = next_wake.min(now + Duration::from_millis(AI_POLL_WAKE_MS));
             }
@@ -1480,6 +1391,19 @@ mod tests {
         assert_eq!(
             resolve_color_rgb(2, LogoStyle::OpenAI),
             Some([0xd9, 0x77, 0x57])
+        );
+
+        assert_eq!(
+            resolve_tray_color(0, LogoStyle::Claude, (None, true)),
+            (None, true)
+        );
+        assert_eq!(
+            resolve_tray_color(0, LogoStyle::Claude, (Some([32, 32, 32]), false)),
+            (Some([32, 32, 32]), false)
+        );
+        assert_eq!(
+            resolve_tray_color(1, LogoStyle::OpenAI, (Some([32, 32, 32]), false)),
+            (Some(LogoStyle::OpenAI.brand_rgb()), false)
         );
     }
 

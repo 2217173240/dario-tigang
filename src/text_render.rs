@@ -374,6 +374,7 @@ pub fn render_text_mask(_text: &str) -> Vec<f32> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn renders_crisp_countdown_strings() {
         for sample in ["收 5", "收 3", "放 2", "完成", "3", "2", "1"] {
@@ -409,6 +410,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn blit_text_populates_right_region_without_touching_icon_region() {
         let w = 91;
@@ -438,5 +440,17 @@ mod tests {
         }
         assert!(left_ink > 35.0, "left CJK slot too faint: {left_ink}");
         assert!(right_ink > 20.0, "right digit slot too faint: {right_ink}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_fallback_returns_empty_mask_safely() {
+        let mask = render_text_mask("收 5");
+        assert_eq!(mask.len(), TEXT_BOX_W * TEXT_BOX_H);
+        assert!(mask.iter().all(|&a| a == 0.0));
+
+        let mut canvas = vec![0.0f32; 91 * 36];
+        blit_text(&mut canvas, 91, 36, "收 5");
+        assert!(canvas.iter().all(|&a| a == 0.0));
     }
 }

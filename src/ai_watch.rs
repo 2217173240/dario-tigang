@@ -88,9 +88,7 @@ impl WatchPaths {
     }
 
     fn detect_default() -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let home = crate::platform::home_dir().unwrap_or_else(std::env::temp_dir);
         Self::from_home(&home)
     }
 }
@@ -238,7 +236,11 @@ impl AiWatcher {
         let demo_override = std::env::var("DARIO_TIGANG_DEMO")
             .ok()
             .and_then(|v| parse_demo_provider(&v));
-        Self::with_paths(WatchPaths::detect_default(), is_pid_alive, demo_override)
+        Self::with_paths(
+            WatchPaths::detect_default(),
+            crate::platform::is_pid_alive,
+            demo_override,
+        )
     }
 
     fn with_paths(
@@ -246,7 +248,8 @@ impl AiWatcher {
         pid_checker: fn(u32) -> bool,
         demo_override: Option<AiProvider>,
     ) -> Self {
-        let vibe_present = paths.vibe_lastrun.exists() || paths.vibe_sessions.exists();
+        let vibe_present = cfg!(target_os = "macos")
+            && (paths.vibe_lastrun.exists() || paths.vibe_sessions.exists());
         Self {
             paths,
             pid_checker,
@@ -286,9 +289,9 @@ impl AiWatcher {
     pub fn mode_label(&self) -> String {
         if self.demo_override.is_some() {
             "演示模式".to_string()
-        } else if self.vibe_alive {
+        } else if cfg!(target_os = "macos") && self.vibe_alive {
             "Vibe Island + 本地会话（只读）".to_string()
-        } else if self.vibe_present {
+        } else if cfg!(target_os = "macos") && self.vibe_present {
             "本地会话监听（Vibe Island 未运行）".to_string()
         } else {
             "本地会话监听（Claude / Codex / Gemini）".to_string()
@@ -296,34 +299,36 @@ impl AiWatcher {
     }
 
     fn poll_at(&mut self, now_unix: f64) -> AiActivity {
-        let vibe_status = self.check_vibe_island_status();
-        let vibe_alive = vibe_status == VibeIslandStatus::Alive;
-        self.vibe_alive = vibe_alive;
-        self.vibe_present =
-            vibe_alive || self.paths.vibe_lastrun.exists() || self.paths.vibe_sessions.exists();
-
         let mut merged: HashMap<String, ActiveSession> = HashMap::new();
 
-        // Tier 1a: Passive incremental tail of Vibe Island's socket event log.
-        self.poll_vibe_log(now_unix, vibe_status);
-        for (sid, sess) in &self.log_tailer.active_sessions {
-            merge_session(&mut merged, sid.clone(), sess.clone());
-        }
+        if cfg!(target_os = "macos") {
+            let vibe_status = self.check_vibe_island_status();
+            let vibe_alive = vibe_status == VibeIslandStatus::Alive;
+            self.vibe_alive = vibe_alive;
+            self.vibe_present =
+                vibe_alive || self.paths.vibe_lastrun.exists() || self.paths.vibe_sessions.exists();
 
-        // Tier 1b: Passive read of Vibe Island's persisted session-terminals.json.
-        let vibe_state_sessions = self.poll_vibe_sessions_file(now_unix, vibe_status);
-        for (sid, sess) in vibe_state_sessions {
-            // If the live socket log already recorded a Stop/SessionEnd newer than
-            // session-terminals.json's debounced lastActivityAt, respect the newer Stop.
-            if let Some(&stop_ts) = self.log_tailer.stopped_sessions.get(&sid) {
-                if stop_ts >= sess.last_activity_unix - 1.0 {
-                    continue;
-                }
+            // Tier 1a: Passive incremental tail of Vibe Island's socket event log.
+            self.poll_vibe_log(now_unix, vibe_status);
+            for (sid, sess) in &self.log_tailer.active_sessions {
+                merge_session(&mut merged, sid.clone(), sess.clone());
             }
-            merge_session(&mut merged, sid, sess);
+
+            // Tier 1b: Passive read of Vibe Island's persisted session-terminals.json.
+            let vibe_state_sessions = self.poll_vibe_sessions_file(now_unix, vibe_status);
+            for (sid, sess) in vibe_state_sessions {
+                // If the live socket log already recorded a Stop/SessionEnd newer than
+                // session-terminals.json's debounced lastActivityAt, respect the newer Stop.
+                if let Some(&stop_ts) = self.log_tailer.stopped_sessions.get(&sid) {
+                    if stop_ts >= sess.last_activity_unix - 1.0 {
+                        continue;
+                    }
+                }
+                merge_session(&mut merged, sid, sess);
+            }
         }
 
-        // Tier 2: Pure passive native detection (works even when Vibe Island is stopped).
+        // Tier 2: Pure passive native detection (works on both macOS and Windows).
         self.poll_claude_native(now_unix, &mut merged);
         self.poll_codex_native(now_unix, &mut merged);
         self.poll_gemini_native(now_unix, &mut merged);
@@ -1003,7 +1008,7 @@ fn is_vibe_stop_event(event: &str) -> bool {
 fn encode_claude_project_dir(cwd: &str, replace_punct: bool) -> String {
     cwd.chars()
         .map(|c| {
-            if c == '/' || (replace_punct && (c == '.' || c == '_')) {
+            if c == '/' || c == '\\' || c == ':' || (replace_punct && (c == '.' || c == '_')) {
                 '-'
             } else {
                 c
@@ -1164,28 +1169,6 @@ fn current_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-#[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: kill(pid, 0) sends no signal; it only checks whether the process exists.
-    let rc = unsafe { kill(pid as i32, 0) };
-    if rc == 0 {
-        return true;
-    }
-    // EPERM (1) indicates the process exists under another user.
-    std::io::Error::last_os_error().raw_os_error() == Some(1)
-}
-
-#[cfg(not(unix))]
-fn is_pid_alive(_pid: u32) -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,6 +1204,7 @@ mod tests {
         false
     }
 
+    #[cfg(target_os = "macos")]
     fn alive_only_9999(pid: u32) -> bool {
         pid == 9999
     }
@@ -1252,6 +1236,7 @@ mod tests {
         assert_eq!(map_provider("dsh", Some("deepseek-r1")), None);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn vibe_session_terminals_parsing_and_staleness_expiry() {
         let home = temp_test_home("vibe_sessions");
@@ -1312,6 +1297,7 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn vibe_socket_log_active_to_stop_transition_and_overrides_stale_processing() {
         let home = temp_test_home("vibe_log_transitions");
@@ -1408,7 +1394,14 @@ mod tests {
         assert_eq!(act.provider, Some(AiProvider::Claude));
         assert_eq!(act.active_count, 1);
         assert_eq!(act.status_text, "Claude 思考中");
-        assert!(watcher.mode_label().contains("未运行"));
+        if cfg!(target_os = "macos") {
+            assert!(watcher.mode_label().contains("未运行"));
+        } else {
+            assert_eq!(
+                watcher.mode_label(),
+                "本地会话监听（Claude / Codex / Gemini）"
+            );
+        }
 
         let mut dead_watcher = AiWatcher::with_paths(paths.clone(), always_dead, None);
         let dead_act = dead_watcher.poll_at(now_unix);
@@ -1491,6 +1484,7 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn deduplicates_same_session_across_vibe_island_and_native_claude() {
         let home = temp_test_home("dedup_session");
@@ -1587,6 +1581,7 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn vibe_log_rotation_resets_offset_and_tracks_new_events() {
         let home = temp_test_home("vibe_log_rotate");
@@ -1644,5 +1639,25 @@ mod tests {
         assert_eq!(a3.provider, Some(AiProvider::Gemini));
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn encode_claude_project_dir_handles_unix_and_windows_paths() {
+        assert_eq!(
+            encode_claude_project_dir("/tmp/my_demo.proj", false),
+            "-tmp-my_demo.proj"
+        );
+        assert_eq!(
+            encode_claude_project_dir("/tmp/my_demo.proj", true),
+            "-tmp-my-demo-proj"
+        );
+        assert_eq!(
+            encode_claude_project_dir(r"C:\dev\my_app.v2", false),
+            "C--dev-my_app.v2"
+        );
+        assert_eq!(
+            encode_claude_project_dir(r"C:\dev\my_app.v2", true),
+            "C--dev-my-app-v2"
+        );
     }
 }

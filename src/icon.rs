@@ -521,14 +521,17 @@ mod tests {
             assert_eq!(ww, 91);
             assert_eq!(wide.len(), 91 * 36 * 4);
 
-            // Text area [38..91] must contain rendered text alpha
-            let mut text_alpha: u64 = 0;
-            for y in 0..ICON_HEIGHT {
-                for x in 38..WIDE_WIDTH {
-                    text_alpha += wide[(y * WIDE_WIDTH + x) * 4 + 3] as u64;
+            // Text area [38..91] must contain rendered text alpha on macOS (CoreText).
+            #[cfg(target_os = "macos")]
+            {
+                let mut text_alpha: u64 = 0;
+                for y in 0..ICON_HEIGHT {
+                    for x in 38..WIDE_WIDTH {
+                        text_alpha += wide[(y * WIDE_WIDTH + x) * 4 + 3] as u64;
+                    }
                 }
+                assert!(text_alpha > 8_000, "{style:?} wide text missing");
             }
-            assert!(text_alpha > 8_000, "{style:?} wide text missing");
 
             let (dotted, _) = render_rgba(style, 0.0, true, None, None);
             // Dot center at (31, 4) must be opaque

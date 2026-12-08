@@ -103,13 +103,7 @@ impl Default for Store {
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home)
-            .join("Library/Application Support")
-            .join("DarioTiGang")
-    } else {
-        std::env::temp_dir().join("DarioTiGang")
-    }
+    crate::platform::app_data_dir()
 }
 
 pub fn state_path() -> PathBuf {
