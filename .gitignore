@@ -1,0 +1,8 @@
+/target
+/build
+/release
+*.dmg
+*.zip
+.DS_Store
+release_staging_*
+release_verify_*
